@@ -162,14 +162,29 @@
           
           <div class="flex-1 overflow-auto p-4">
             <div v-if="!selectedFile">
-              <button 
-                @click="refreshFiles" 
-                class="mb-4 bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded transition w-full"
-              >
-                Refresh
-              </button>
+              <div class="mb-4 space-y-2">
+                <button 
+                  @click="refreshFiles" 
+                  class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded transition w-full flex items-center justify-center gap-2"
+                >
+                  <span>🔄</span>
+                  <span>Refresh</span>
+                </button>
+                <input 
+                  v-model="fileSearchQuery"
+                  type="text"
+                  placeholder="🔍 Search files..."
+                  class="w-full px-4 py-2 bg-gray-700 border border-gray-600 rounded focus:outline-none focus:border-blue-500"
+                >
+              </div>
+              
+              <div v-if="filteredFileTree.length === 0" class="text-center text-gray-400 py-8">
+                <p v-if="fileSearchQuery">No files match "{{ fileSearchQuery }}"</p>
+                <p v-else>No files yet. Use AI to create some!</p>
+              </div>
+              
               <div class="space-y-1">
-                <div v-for="item in fileTree" :key="item.path">
+                <div v-for="item in filteredFileTree" :key="item.path">
                   <file-tree-item 
                     :item="item" 
                     @select="selectFile"
@@ -178,21 +193,38 @@
               </div>
             </div>
             <div v-else class="space-y-4">
-              <button 
-                @click="selectedFile = null" 
-                class="bg-gray-700 hover:bg-gray-600 px-4 py-2 rounded transition"
-              >
-                ← Back to tree
-              </button>
+              <div class="flex items-center gap-2">
+                <button 
+                  @click="selectedFile = null; fileSearchQuery = ''" 
+                  class="bg-gray-700 hover:bg-gray-600 px-4 py-2 rounded transition"
+                >
+                  ← Back
+                </button>
+                <div class="flex-1 text-sm text-gray-400">
+                  <span class="opacity-60">{{ currentProject.name }} /</span> {{ selectedFile.path }}
+                </div>
+              </div>
               <div>
                 <div class="flex justify-between items-center mb-2">
-                  <h3 class="font-bold">{{ selectedFile.name }}</h3>
-                  <button 
-                    @click="saveFile" 
-                    class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded transition text-sm"
-                  >
-                    Save
-                  </button>
+                  <div class="flex items-center gap-2">
+                    <span class="text-2xl">{{ getFileIcon(selectedFile.name) }}</span>
+                    <h3 class="font-bold">{{ selectedFile.name }}</h3>
+                  </div>
+                  <div class="flex gap-2">
+                    <button 
+                      @click="downloadFile" 
+                      class="bg-gray-600 hover:bg-gray-500 px-4 py-2 rounded transition text-sm"
+                      title="Download file"
+                    >
+                      💾
+                    </button>
+                    <button 
+                      @click="saveFile" 
+                      class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded transition text-sm"
+                    >
+                      Save
+                    </button>
+                  </div>
                 </div>
                 <textarea 
                   v-model="fileContent" 

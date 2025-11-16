@@ -11,6 +11,7 @@ createApp({
       currentProject: null,
       newProjectName: '',
       fileTree: [],
+      fileSearchQuery: '',
       selectedFile: null,
       fileContent: '',
       chatMessages: [],
@@ -22,6 +23,39 @@ createApp({
       agentRunning: false,
       ws: null
     };
+  },
+  
+  computed: {
+    filteredFileTree() {
+      if (!this.fileSearchQuery) {
+        return this.fileTree;
+      }
+      
+      const query = this.fileSearchQuery.toLowerCase();
+      
+      const filterTree = (items) => {
+        return items.reduce((acc, item) => {
+          if (item.type === 'directory') {
+            const filteredChildren = filterTree(item.children || []);
+            const nameMatches = item.name.toLowerCase().includes(query);
+            
+            if (nameMatches || filteredChildren.length > 0) {
+              acc.push({
+                ...item,
+                children: filteredChildren
+              });
+            }
+          } else {
+            if (item.name.toLowerCase().includes(query)) {
+              acc.push(item);
+            }
+          }
+          return acc;
+        }, []);
+      };
+      
+      return filterTree(this.fileTree);
+    }
   },
   
   async mounted() {
@@ -143,29 +177,44 @@ createApp({
       if (!this.currentProject) return;
 
       try {
+        console.log('🔄 Refreshing file tree for project:', this.currentProject._id);
         const res = await fetch(`/api/files/${this.currentProject._id}/tree`);
         if (res.ok) {
-          this.fileTree = await res.json();
+          const tree = await res.json();
+          console.log('📁 File tree loaded:', tree);
+          console.log('📊 Tree structure:', JSON.stringify(tree, null, 2));
+          this.fileTree = tree;
+        } else {
+          console.error('❌ Failed to load file tree:', res.status, res.statusText);
         }
       } catch (error) {
-        console.error('Refresh files error:', error);
+        console.error('❌ Refresh files error:', error);
       }
     },
 
     async selectFile(file) {
-      if (file.type !== 'file') return;
+      console.log('🎯 File selected:', file);
+      
+      if (file.type !== 'file') {
+        console.log('⚠️ Selected item is not a file, type:', file.type);
+        return;
+      }
 
       try {
+        console.log('📖 Loading file content:', file.path);
         const res = await fetch(
           `/api/files/${this.currentProject._id}/file?path=${encodeURIComponent(file.path)}`
         );
         if (res.ok) {
           const data = await res.json();
+          console.log('✅ File loaded successfully, size:', data.content.length, 'bytes');
           this.selectedFile = file;
           this.fileContent = data.content;
+        } else {
+          console.error('❌ Failed to load file:', res.status, res.statusText);
         }
       } catch (error) {
-        console.error('Load file error:', error);
+        console.error('❌ Load file error:', error);
       }
     },
 
@@ -192,6 +241,34 @@ createApp({
         console.error('Save file error:', error);
         alert('Network error');
       }
+    },
+
+    downloadFile() {
+      if (!this.selectedFile || !this.fileContent) return;
+      
+      const blob = new Blob([this.fileContent], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = this.selectedFile.name;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    },
+
+    getFileIcon(filename) {
+      const ext = filename.split('.').pop().toLowerCase();
+      const icons = {
+        'js': '📜', 'json': '📋', 'md': '📝', 'txt': '📄',
+        'html': '🌐', 'css': '🎨', 'vue': '💚', 'ts': '🔷',
+        'jsx': '⚛️', 'tsx': '⚛️', 'py': '🐍', 'java': '☕',
+        'go': '🐹', 'rs': '🦀', 'sh': '🔧', 'yml': '⚙️',
+        'yaml': '⚙️', 'xml': '📰', 'svg': '🖼️', 'png': '🖼️',
+        'jpg': '🖼️', 'jpeg': '🖼️', 'gif': '🖼️', 'pdf': '📕',
+        'zip': '📦', 'gz': '📦', 'tar': '📦'
+      };
+      return icons[ext] || '📄';
     },
 
     toggleChat() {
@@ -302,21 +379,35 @@ createApp({
 
   components: {
     'file-tree-item': {
+      name: 'FileTreeItem', // Add name for recursive use
       props: ['item'],
       emits: ['select'],
       template: `
         <div>
           <div 
             @click="handleClick" 
-            class="px-3 py-1 hover:bg-gray-700 rounded cursor-pointer flex items-center gap-2"
+            :class="[
+              'px-3 py-2 hover:bg-gray-700 rounded cursor-pointer flex items-center gap-2 transition-colors',
+              selectedItem && selectedItem.path === item.path ? 'bg-gray-600' : ''
+            ]"
           >
-            <span v-if="item.type === 'directory'">📁</span>
-            <span v-else>📄</span>
-            <span>{{ item.name }}</span>
+            <span v-if="item.type === 'directory'" class="text-yellow-400">
+              {{ expanded ? '📂' : '📁' }}
+            </span>
+            <span v-else class="text-blue-400">
+              {{ getFileIcon(item.name) }}
+            </span>
+            <span class="flex-1">{{ item.name }}</span>
+            <span v-if="item.type === 'directory' && item.children" class="text-xs text-gray-500">
+              ({{ item.children.length }})
+            </span>
+            <span v-if="item.type === 'file'" class="text-xs text-gray-500">
+              {{ formatSize(item.size) }}
+            </span>
           </div>
-          <div v-if="item.type === 'directory' && expanded" class="ml-4">
-            <file-tree-item 
-              v-for="child in item.children" 
+          <div v-if="item.type === 'directory' && expanded && item.children" class="ml-4 border-l border-gray-700 pl-2">
+            <FileTreeItem 
+              v-for="child in sortedChildren" 
               :key="child.path" 
               :item="child"
               @select="$emit('select', $event)"
@@ -326,16 +417,80 @@ createApp({
       `,
       data() {
         return {
-          expanded: false
+          expanded: false,
+          selectedItem: null
         };
+      },
+      computed: {
+        sortedChildren() {
+          if (!this.item.children) return [];
+          return [...this.item.children].sort((a, b) => {
+            // Directories first
+            if (a.type === 'directory' && b.type !== 'directory') return -1;
+            if (a.type !== 'directory' && b.type === 'directory') return 1;
+            // Then alphabetically
+            return a.name.localeCompare(b.name);
+          });
+        }
       },
       methods: {
         handleClick() {
+          console.log('🖱️ Item clicked:', this.item.name, 'Type:', this.item.type);
+          
           if (this.item.type === 'directory') {
             this.expanded = !this.expanded;
+            console.log('📂 Folder', this.expanded ? 'expanded' : 'collapsed', ':', this.item.name);
+            console.log('📊 Children count:', this.item.children ? this.item.children.length : 0);
+            
+            if (this.item.children) {
+              console.log('📁 Children:', this.item.children.map(c => `${c.type === 'directory' ? '📁' : '📄'} ${c.name}`));
+            } else {
+              console.warn('⚠️ No children array found for directory:', this.item.name);
+            }
           } else {
+            console.log('📄 File selected, emitting select event');
+            this.selectedItem = this.item;
             this.$emit('select', this.item);
           }
+        },
+        getFileIcon(filename) {
+          const ext = filename.split('.').pop().toLowerCase();
+          const icons = {
+            'js': '📜',
+            'json': '📋',
+            'md': '📝',
+            'txt': '📄',
+            'html': '🌐',
+            'css': '🎨',
+            'vue': '💚',
+            'ts': '🔷',
+            'jsx': '⚛️',
+            'tsx': '⚛️',
+            'py': '🐍',
+            'java': '☕',
+            'go': '🐹',
+            'rs': '🦀',
+            'sh': '🔧',
+            'yml': '⚙️',
+            'yaml': '⚙️',
+            'xml': '📰',
+            'svg': '🖼️',
+            'png': '🖼️',
+            'jpg': '🖼️',
+            'jpeg': '🖼️',
+            'gif': '🖼️',
+            'pdf': '📕',
+            'zip': '📦',
+            'gz': '📦',
+            'tar': '📦'
+          };
+          return icons[ext] || '📄';
+        },
+        formatSize(bytes) {
+          if (!bytes) return '';
+          if (bytes < 1024) return bytes + 'B';
+          if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + 'KB';
+          return (bytes / (1024 * 1024)).toFixed(1) + 'MB';
         }
       }
     }

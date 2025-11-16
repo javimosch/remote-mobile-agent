@@ -19,25 +19,32 @@ async function getProjectPath(projectId, userId) {
 
 router.get('/:projectId/tree', async (req, res) => {
   try {
+    console.log('[FILES] Getting tree for project:', req.params.projectId);
     const projectPath = await getProjectPath(req.params.projectId, req.session.userId);
+    console.log('[FILES] Project path:', projectPath);
     
     async function buildTree(dirPath, relativePath = '') {
       const entries = await fs.readdir(dirPath, { withFileTypes: true });
       const tree = [];
+
+      console.log(`[FILES] Reading directory: ${dirPath}, found ${entries.length} entries`);
 
       for (const entry of entries) {
         const entryPath = path.join(dirPath, entry.name);
         const relPath = path.join(relativePath, entry.name);
 
         if (entry.isDirectory()) {
+          const children = await buildTree(entryPath, relPath);
+          console.log(`[FILES] Directory: ${entry.name}, children: ${children.length}`);
           tree.push({
             name: entry.name,
             path: relPath,
             type: 'directory',
-            children: await buildTree(entryPath, relPath)
+            children: children
           });
         } else {
           const stats = await fs.stat(entryPath);
+          console.log(`[FILES] File: ${entry.name}, size: ${stats.size} bytes`);
           tree.push({
             name: entry.name,
             path: relPath,
@@ -51,9 +58,11 @@ router.get('/:projectId/tree', async (req, res) => {
     }
 
     const tree = await buildTree(projectPath);
+    console.log('[FILES] Tree built, root items:', tree.length);
+    console.log('[FILES] Sending tree:', JSON.stringify(tree, null, 2));
     res.json(tree);
   } catch (error) {
-    console.error('Get tree error:', error);
+    console.error('[FILES] Get tree error:', error);
     res.status(500).json({ error: error.message });
   }
 });

@@ -3,6 +3,9 @@ const fs = require('fs').promises;
 const path = require('path');
 const { promisify } = require('util');
 const execAsync = promisify(exec);
+const HistoryService = require('./services/history');
+const SnapshotService = require('./services/snapshots');
+const TaskService = require('./services/tasks');
 
 class AIAgent {
   constructor(projectPath, historyDir, preferredCLI = null, model = null) {
@@ -10,8 +13,11 @@ class AIAgent {
     this.historyDir = historyDir;
     this.isRunning = false;
     this.availableCLI = null;
-    this.preferredCLI = preferredCLI; // 'copilot', 'gemini', or 'opencode'
-    this.model = model; // model name
+    this.preferredCLI = preferredCLI;
+    this.model = model;
+    this.historyService = new HistoryService(projectPath);
+    this.snapshotService = new SnapshotService(projectPath);
+    this.taskService = new TaskService(projectPath);
   }
 
   async checkAvailableCLI() {
@@ -101,42 +107,29 @@ class AIAgent {
     }
   }
 
-  async getNextHistoryNumber() {
-    try {
-      const files = await fs.readdir(this.historyDir);
-      const mdFiles = files.filter(f => f.endsWith('.md'));
-      const numbers = mdFiles.map(f => parseInt(f.replace('.md', ''))).filter(n => !isNaN(n));
-      return numbers.length > 0 ? Math.max(...numbers) + 1 : 1;
-    } catch (error) {
-      return 1;
-    }
-  }
 
-  async getHistorySummaries() {
-    try {
-      const files = await fs.readdir(this.historyDir);
-      const mdFiles = files.filter(f => f.endsWith('.md')).sort((a, b) => {
-        return parseInt(a.replace('.md', '')) - parseInt(b.replace('.md', ''));
-      });
-
-      const summaries = [];
-      for (const file of mdFiles.slice(-5)) {
-        const content = await fs.readFile(path.join(this.historyDir, file), 'utf-8');
-        summaries.push(`## ${file}\n${content}`);
-      }
-
-      return summaries.join('\n\n');
-    } catch (error) {
-      return '';
-    }
-  }
 
   async executeCommand(prompt, onOutput, onComplete) {
     if (this.isRunning) {
       return { error: 'Agent is already running' };
     }
 
-    // Check for available CLI
+    try {
+      await this.historyService.bootstrap();
+      await this.taskService.init();
+    } catch (error) {
+      console.error('[AI_AGENT] Bootstrap error:', error);
+      return { error: `Failed to initialize history: ${error.message}` };
+    }
+
+    const preWorkResult = await this.historyService.preWorkHook();
+    if (preWorkResult.gaps && preWorkResult.gaps.length > 0) {
+      onOutput({ 
+        type: 'stdout', 
+        data: `[HISTORY] Healed ${preWorkResult.gaps.length} gap(s) in history\n` 
+      });
+    }
+
     const cli = await this.checkAvailableCLI();
     
     if (!cli) {
@@ -172,9 +165,11 @@ ${this.projectPath}
     }
 
     this.isRunning = true;
-    const historyNum = await this.getNextHistoryNumber();
+    const historyNum = await this.historyService.getNextNumber();
     const historyPath = path.join(this.historyDir, `${historyNum}.md`);
-    const historySummaries = await this.getHistorySummaries();
+    
+    const lastEntries = await this.historyService.getLastEntries(3);
+    const historySummaries = lastEntries.map(e => `## ${e.file}\n${e.content}`).join('\n\n');
 
     const enrichedPrompt = `
 Previous work summaries:
@@ -183,10 +178,13 @@ ${historySummaries}
 Current task:
 ${prompt}
 
-After completing the task, write a summary to ${historyPath} that includes:
+After completing the task, provide a summary in your response that includes:
 - What was done
 - What files were created/modified
 - Any important decisions or issues encountered
+- Next steps (if any)
+
+DO NOT write to any history file yourself. Just include the summary in your final output.
 `;
 
     let output = '';
@@ -318,12 +316,55 @@ Full path used: ${command}
       }
     });
 
-    agent.on('close', (code, signal) => {
+    agent.on('close', async (code, signal) => {
       clearTimeout(timeout);
       this.isRunning = false;
       console.log(`[AI_AGENT] Process closed with code ${code}, signal ${signal}`);
       
       try {
+        if (code !== 0) {
+          const errorContent = this.historyService.generateErrorContent(historyNum, {
+            code,
+            signal,
+            errorOutput,
+            cli: this.availableCLI,
+            model: this.model,
+            prompt
+          });
+          await this.historyService.writeEntryAtomic(historyNum, errorContent);
+          console.log(`[AI_AGENT] Error history written to entry ${historyNum}`);
+        } else {
+          // Write success entry using our history service
+          const successContent = this.historyService.generateSuccessContent(historyNum, {
+            cli: this.availableCLI,
+            model: this.model,
+            prompt,
+            output
+          });
+          await this.historyService.writeEntryAtomic(historyNum, successContent);
+          console.log(`[AI_AGENT] Success history written to entry ${historyNum}`);
+          
+          // Sync tasks from the entry we just wrote
+          try {
+            const historyContent = await fs.readFile(historyPath, 'utf-8');
+            const tasksAdded = await this.taskService.syncFromHistory(historyNum, historyContent);
+            if (tasksAdded > 0) {
+              console.log(`[AI_AGENT] Added ${tasksAdded} tasks from history entry ${historyNum}`);
+            }
+          } catch (error) {
+            console.error('[AI_AGENT] Error syncing tasks:', error.message);
+          }
+
+          const shouldSnapshot = await this.snapshotService.shouldTakeSnapshot(10);
+          if (shouldSnapshot) {
+            try {
+              await this.snapshotService.createSnapshot('auto');
+            } catch (error) {
+              console.error('[AI_AGENT] Error creating snapshot:', error.message);
+            }
+          }
+        }
+
         onComplete({ 
           code, 
           signal,
@@ -351,6 +392,30 @@ Full path used: ${command}
       cli,
       model: this.model || 'auto'
     };
+  }
+  
+  async getHealth() {
+    return await this.historyService.getHealth();
+  }
+
+  async cleanupTempFiles() {
+    return await this.historyService.cleanupTempFiles();
+  }
+
+  async listSnapshots() {
+    return await this.snapshotService.listSnapshots();
+  }
+
+  async createManualSnapshot() {
+    return await this.snapshotService.createSnapshot('manual');
+  }
+
+  async getTasks(status = null) {
+    return await this.taskService.getTasks(status);
+  }
+
+  async updateTaskStatus(taskId, status) {
+    return await this.taskService.updateTaskStatus(taskId, status);
   }
 }
 

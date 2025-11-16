@@ -410,10 +410,21 @@ createApp({
           // Check if this is stdout or stderr
           if (data.data) {
             const outputType = data.outputType === 'stderr' ? 'error' : 'agent';
-            this.chatMessages.push({ 
-              type: outputType, 
-              content: data.data 
-            });
+            
+            // Smart message grouping: append to last message if same type
+            const lastMessage = this.chatMessages[this.chatMessages.length - 1];
+            if (lastMessage && lastMessage.type === outputType) {
+              // Append to existing message
+              lastMessage.content += data.data;
+              console.log('📝 Appended to existing message block');
+            } else {
+              // Create new message block
+              this.chatMessages.push({ 
+                type: outputType, 
+                content: data.data 
+              });
+              console.log('➕ Created new message block');
+            }
             this.scrollChatToBottom();
           }
         } else if (data.type === 'agent_complete') {

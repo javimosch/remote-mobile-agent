@@ -583,13 +583,20 @@ createApp({
           const status = data.code === 0 ? "✅" : "⚠️";
           this.chatMessages.push({
             type: "system",
-            content: `${status} Task completed (exit code: ${data.code})`,
+            content: data.message || `${status} Task completed (exit code: ${data.code})`,
           });
           this.scrollChatToBottom();
 
           // Refresh file tree after agent completes
           console.log("🔄 Auto-refreshing file tree...");
           this.refreshFiles();
+        } else if (data.type === "agent_stopped") {
+          this.agentRunning = false;
+          this.chatMessages.push({
+            type: "system",
+            content: "🛑 Agent stopped",
+          });
+          this.scrollChatToBottom();
         } else if (data.type === "fs_updated") {
           console.log("📁 File system updated, refreshing...");
           // Auto-refresh when backend detects file changes
@@ -661,6 +668,56 @@ createApp({
           console.log("📜 Scrolled chat to bottom");
         }
       });
+    },
+
+    stopAgent() {
+      if (!this.currentProject) return;
+      
+      console.log('🛑 Stopping agent...');
+      
+      this.ws.send(
+        JSON.stringify({
+          type: 'stop_agent',
+          projectId: this.currentProject._id
+        })
+      );
+    },
+
+    compactHistory() {
+      if (!this.currentProject || this.agentRunning) return;
+      
+      const confirmed = confirm(
+        'Compact history will:\n' +
+        '1. Summarize all history entries into one\n' +
+        '2. Backup old entries to a timestamped folder\n' +
+        '3. Use the currently selected CLI/model\n\n' +
+        'This cannot be easily undone. Continue?'
+      );
+      
+      if (!confirmed) return;
+      
+      console.log('📦 Compacting history...', {
+        cli: this.selectedCLI,
+        model: this.selectedModel
+      });
+      
+      this.agentRunning = true;
+      
+      this.chatMessages.push({
+        type: 'system',
+        content: '📦 Compacting history... This may take a moment.'
+      });
+      
+      this.ws.send(
+        JSON.stringify({
+          type: 'compact_history',
+          projectId: this.currentProject._id,
+          cli: this.selectedCLI,
+          model: this.selectedModel !== 'auto' ? this.selectedModel : null
+        })
+      );
+      
+      this.scrollChatToBottom();
     },
   },
 

@@ -10,8 +10,8 @@ class AIAgent {
     this.historyDir = historyDir;
     this.isRunning = false;
     this.availableCLI = null;
-    this.preferredCLI = preferredCLI; // 'copilot' or 'gemini'
-    this.model = model; // model name for gemini
+    this.preferredCLI = preferredCLI; // 'copilot', 'gemini', or 'opencode'
+    this.model = model; // model name
   }
 
   async checkAvailableCLI() {
@@ -50,6 +50,21 @@ class AIAgent {
       // copilot not found via which/where
     }
 
+    // Check for opencode
+    try {
+      const { stdout } = await execAsync('which opencode 2>/dev/null || where opencode 2>nul', { 
+        timeout: 5000,
+        env: process.env 
+      });
+      if (stdout.trim()) {
+        this.availableCLI = 'opencode';
+        this.cliPath = stdout.trim();
+        return 'opencode';
+      }
+    } catch (e) {
+      // opencode not found
+    }
+
     // Check for gemini
     try {
       const { stdout } = await execAsync('which gemini 2>/dev/null || where gemini 2>nul', { 
@@ -66,6 +81,24 @@ class AIAgent {
     }
 
     return null;
+  }
+
+  async getOpenCodeModels() {
+    try {
+      const { stdout } = await execAsync('opencode models 2>/dev/null', {
+        timeout: 10000,
+        env: process.env
+      });
+      
+      const models = stdout.trim().split('\n')
+        .filter(line => line.startsWith('opencode/'))
+        .map(line => line.trim());
+      
+      return models;
+    } catch (e) {
+      console.log('[AI_AGENT] Error fetching opencode models:', e.message);
+      return [];
+    }
   }
 
   async getNextHistoryNumber() {
@@ -189,6 +222,17 @@ After completing the task, write a summary to ${historyPath} that includes:
       } else {
         onOutput({ type: 'stdout', data: `🤖 Using Google Gemini CLI (${cliPath})...\n\n` });
       }
+    } else if (cli === 'opencode') {
+      command = cliPath;
+      args = ['run'];
+      
+      // Add model flag if specified
+      if (this.model && this.model !== 'auto') {
+        args.push('-m', this.model);
+        onOutput({ type: 'stdout', data: `🤖 Using OpenCode CLI (${cliPath}) with model ${this.model}...\n\n` });
+      } else {
+        onOutput({ type: 'stdout', data: `🤖 Using OpenCode CLI (${cliPath})...\n\n` });
+      }
     }
 
     const agent = spawn(command, args, {
@@ -196,6 +240,25 @@ After completing the task, write a summary to ${historyPath} that includes:
       shell: false,
       env: process.env
     });
+
+    // For OpenCode, write prompt to stdin
+    if (cli === 'opencode') {
+      agent.stdin.write(enrichedPrompt);
+      agent.stdin.end();
+    }
+
+    // Add timeout to prevent hanging processes
+    const timeout = setTimeout(() => {
+      if (agent && !agent.killed) {
+        console.log('[AI_AGENT] Killing process due to timeout');
+        agent.kill('SIGTERM');
+        setTimeout(() => {
+          if (agent && !agent.killed) {
+            agent.kill('SIGKILL');
+          }
+        }, 5000); // Force kill after 5 seconds
+      }
+    }, 120000); // 2 minutes timeout
 
     // Handle spawn errors immediately
     agent.on('error', (error) => {
@@ -256,6 +319,7 @@ Full path used: ${command}
     });
 
     agent.on('close', (code, signal) => {
+      clearTimeout(timeout);
       this.isRunning = false;
       console.log(`[AI_AGENT] Process closed with code ${code}, signal ${signal}`);
       

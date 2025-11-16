@@ -36,7 +36,11 @@ createApp({
           { value: "gemini-2.5-flash", label: "2.5 Flash" },
           { value: "gemini-2.5-flash-lite", label: "2.5 Flash lite" },
         ],
+        opencode: [{ value: "auto", label: "Auto (loading...)" }],
       },
+      opencodeModels: [],
+      modelSearchQuery: "",
+      showModelDropdown: false,
     };
   },
 
@@ -114,7 +118,28 @@ createApp({
     },
 
     availableModels() {
+      if (this.selectedCLI === "opencode") {
+        const models = [{ value: "auto", label: "Auto" }];
+        if (this.opencodeModels.length > 0) {
+          this.opencodeModels.forEach((model) => {
+            models.push({ value: model, label: model });
+          });
+        }
+        return models;
+      }
       return this.modelsByCLI[this.selectedCLI] || [];
+    },
+
+    filteredModels() {
+      if (!this.modelSearchQuery) {
+        return this.availableModels;
+      }
+      const query = this.modelSearchQuery.toLowerCase();
+      return this.availableModels.filter(
+        (m) =>
+          m.value.toLowerCase().includes(query) ||
+          m.label.toLowerCase().includes(query),
+      );
     },
   },
 
@@ -145,6 +170,14 @@ createApp({
   async mounted() {
     console.log("🎨 UI State loaded from localStorage:", this.layoutMode);
     await this.checkAuth();
+    await this.loadOpenCodeModels();
+
+    // Close dropdown when clicking outside
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".model-dropdown-container")) {
+        this.showModelDropdown = false;
+      }
+    });
   },
 
   methods: {
@@ -213,6 +246,39 @@ createApp({
         this.selectedCLI,
         "- Reset model to auto",
       );
+
+      // Load opencode models if switching to opencode
+      if (this.selectedCLI === "opencode" && this.opencodeModels.length === 0) {
+        this.loadOpenCodeModels();
+      }
+    },
+
+    async loadOpenCodeModels() {
+      try {
+        const res = await fetch("/api/agent/opencode-models");
+        if (res.ok) {
+          const data = await res.json();
+          this.opencodeModels = data.models || [];
+          console.log(
+            "✅ Loaded OpenCode models:",
+            this.opencodeModels.length,
+            "models",
+          );
+        }
+      } catch (error) {
+        console.error("❌ Error loading OpenCode models:", error);
+      }
+    },
+
+    toggleModelDropdown() {
+      this.showModelDropdown = !this.showModelDropdown;
+    },
+
+    selectModel(model) {
+      this.selectedModel = model.value;
+      this.showModelDropdown = false;
+      this.modelSearchQuery = "";
+      console.log("✅ Selected model:", model.value);
     },
 
     async checkAuth() {

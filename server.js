@@ -96,6 +96,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/projects', require('./routes/projects'));
 app.use('/api/files', require('./routes/files'));
+app.use('/api/agent', require('./routes/agent'));
 
 const agents = new Map();
 const wsClients = new Map(); // Track WS clients by userId

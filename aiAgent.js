@@ -109,7 +109,7 @@ class AIAgent {
 
 
 
-  async executeCommand(prompt, onOutput, onComplete) {
+  async executeCommand(prompt, onOutput, onComplete, onProcessCreated = null) {
     if (this.isRunning) {
       return { error: 'Agent is already running' };
     }
@@ -238,6 +238,11 @@ DO NOT write to any history file yourself. Just include the summary in your fina
       shell: false,
       env: process.env
     });
+
+    // Store process for stopping capability
+    if (onProcessCreated) {
+      onProcessCreated(agent);
+    }
 
     // For OpenCode, write prompt to stdin
     if (cli === 'opencode') {

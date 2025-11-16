@@ -8,6 +8,7 @@ const http = require('http');
 const WebSocket = require('ws');
 const path = require('path');
 const fs = require('fs');
+const fsPromises = require('fs').promises;
 const AIAgent = require('./aiAgent');
 const Project = require('./models/Project');
 const { loadIgnorePatterns, shouldIgnore } = require('./ignorePatterns');
@@ -100,6 +101,7 @@ app.use('/api/agent', require('./routes/agent'));
 app.use('/api/health', require('./routes/health'));
 
 const agents = new Map();
+const runningProcesses = new Map(); // Store spawned processes for stopping
 const wsClients = new Map();
 const projectLocks = new Map();
 
@@ -299,6 +301,10 @@ wss.on('connection', async (ws, req) => {
               } catch (error) {
                 logger.error('AI_AGENT', 'Error in completion callback', error);
               }
+            },
+            (process) => {
+              // Store process for stopping capability
+              runningProcesses.set(projectId, process);
             }
           );
         } catch (error) {
@@ -344,6 +350,283 @@ wss.on('connection', async (ws, req) => {
           }));
         } catch (error) {
           logger.error('WEBSOCKET', 'Error sending fs_refresh response', error);
+        }
+      } else if (data.type === 'stop_agent') {
+        const { projectId } = data;
+        logger.info('AI_AGENT', 'Stop agent requested', { userId, projectId });
+        
+        const process = runningProcesses.get(projectId);
+        if (process && !process.killed) {
+          try {
+            process.kill('SIGTERM');
+            setTimeout(() => {
+              if (process && !process.killed) {
+                process.kill('SIGKILL');
+              }
+            }, 5000);
+            
+            projectLocks.delete(projectId);
+            runningProcesses.delete(projectId);
+            
+            ws.send(JSON.stringify({
+              type: 'agent_stopped',
+              projectId,
+              message: 'Agent stopped successfully'
+            }));
+            
+            logger.info('AI_AGENT', 'Agent stopped', { projectId });
+          } catch (error) {
+            logger.error('AI_AGENT', 'Error stopping agent', error);
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: `Failed to stop agent: ${error.message}`
+            }));
+          }
+        } else {
+          ws.send(JSON.stringify({
+            type: 'info',
+            message: 'No agent running for this project'
+          }));
+        }
+      } else if (data.type === 'compact_history') {
+        const { projectId, cli, model } = data;
+        logger.info('AI_AGENT', 'Compact history requested', { userId, projectId, cli, model });
+        
+        if (projectLocks.get(projectId)) {
+          ws.send(JSON.stringify({
+            type: 'error',
+            message: 'Agent is running. Stop it first before compacting history.'
+          }));
+          return;
+        }
+        
+        try {
+          const project = await Project.findOne({ _id: projectId, userId });
+          if (!project) {
+            ws.send(JSON.stringify({ type: 'error', message: 'Project not found' }));
+            return;
+          }
+          
+          const projectPath = path.join(__dirname, 'data', project.normalizedName);
+          const historyDir = path.join(projectPath, 'history');
+          
+          const agent = new AIAgent(projectPath, historyDir, cli, model);
+          
+          // Get all history entries (exclude 0.md as it's the bootstrap)
+          const files = await fsPromises.readdir(historyDir);
+          const mdFiles = files
+            .filter(f => /^\d+\.md$/.test(f))
+            .filter(f => f !== '0.md')  // Never compact the bootstrap entry
+            .sort((a, b) => {
+              return parseInt(a.replace('.md', '')) - parseInt(b.replace('.md', ''));
+            });
+          
+          if (mdFiles.length === 0) {
+            ws.send(JSON.stringify({
+              type: 'info',
+              message: 'Nothing to compact. History only has the bootstrap entry (0.md).'
+            }));
+            return;
+          }
+          
+          if (mdFiles.length === 1) {
+            ws.send(JSON.stringify({
+              type: 'info',
+              message: 'Nothing to compact. History has only one work entry.'
+            }));
+            return;
+          }
+          
+          // Read all entries (excluding 0.md)
+          let combinedContent = '';
+          for (const file of mdFiles) {
+            const content = await fsPromises.readFile(path.join(historyDir, file), 'utf-8');
+            combinedContent += `\n\n--- ${file} ---\n${content}`;
+          }
+          
+          ws.send(JSON.stringify({
+            type: 'agent_output',
+            projectId,
+            outputType: 'stdout',
+            data: '🔄 Compacting history... This may take a moment.\n\n'
+          }));
+          
+          // Use AI to summarize
+          const compactPrompt = `You are a history compactor. Below is the complete history of a project with multiple entries.
+
+Your task:
+1. Read and understand all the work that has been done
+2. Create a comprehensive but concise summary that preserves all important information
+3. Format it as a single history entry (1.md)
+
+History content:
+${combinedContent}
+
+Please provide a single comprehensive summary that:
+- Captures what was done across all entries
+- Lists all files that were created/modified
+- Preserves important decisions and issues
+- Includes relevant next steps
+
+Format the output as a proper history markdown file with sections.`;
+
+          projectLocks.set(projectId, true);
+          
+          // Mark this as a special maintenance task - don't write history
+          const compactOnComplete = async (result) => {
+            try {
+              projectLocks.delete(projectId);
+              
+              if (result.code === 0) {
+                // Backup old history
+                const backupDir = path.join(historyDir, 'backup-' + Date.now());
+                await fsPromises.mkdir(backupDir, { recursive: true });
+                
+                for (const file of mdFiles) {
+                  await fsPromises.rename(
+                    path.join(historyDir, file),
+                    path.join(backupDir, file)
+                  );
+                }
+                
+                // The agent's output IS the compacted summary
+                const compactedContent = `---
+History-Version: 1
+Timestamp: ${new Date().toISOString()}
+Entry-Type: compacted
+CLI: ${cli}
+Model: ${model || 'auto'}
+---
+
+# Entry 1
+
+## Compacted History
+
+${result.output}
+`;
+                
+                const compactedPath = path.join(historyDir, '1.md');
+                await fsPromises.writeFile(compactedPath, compactedContent);
+                
+                // Rebuild index - only 0.md and 1.md should exist
+                await agent.historyService.rebuildIndex();
+                
+                ws.send(JSON.stringify({
+                  type: 'agent_complete',
+                  projectId,
+                  code: 0,
+                  message: `✅ History compacted! ${mdFiles.length} entries merged into 1.md. Backup saved in ${path.basename(backupDir)}`
+                }));
+                
+                logger.info('AI_AGENT', 'History compacted', { 
+                  projectId, 
+                  entriesCompacted: mdFiles.length,
+                  backupDir: path.basename(backupDir)
+                });
+              } else {
+                ws.send(JSON.stringify({
+                  type: 'error',
+                  message: 'Failed to compact history. Check agent output for details.'
+                }));
+              }
+            } catch (error) {
+              projectLocks.delete(projectId);
+              logger.error('AI_AGENT', 'Error in compact completion', error);
+              ws.send(JSON.stringify({
+                type: 'error',
+                message: `Compact failed: ${error.message}`
+              }));
+            }
+          };
+          
+          // Execute WITHOUT writing to history (no history file created for this operation)
+          const compactAgent = await agent.checkAvailableCLI();
+          if (!compactAgent) {
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: 'No AI CLI available'
+            }));
+            projectLocks.delete(projectId);
+            return;
+          }
+          
+          // Manually execute the compact without going through normal history flow
+          const { spawn } = require('child_process');
+          let command, args;
+          
+          if (compactAgent === 'copilot') {
+            command = agent.cliPath || compactAgent;
+            args = ['-p', compactPrompt, '--allow-all-tools', '--add-dir', projectPath];
+          } else if (compactAgent === 'gemini') {
+            command = agent.cliPath || compactAgent;
+            args = ['-p', compactPrompt, '-y'];
+            if (model && model !== 'auto') {
+              args.push('-m', model);
+            }
+          } else if (compactAgent === 'opencode') {
+            command = agent.cliPath || compactAgent;
+            args = [];
+            if (model && model !== 'auto') {
+              args.push('-m', model);
+            }
+          }
+          
+          const compactProcess = spawn(command, args, {
+            cwd: projectPath,
+            shell: false,
+            env: process.env
+          });
+          
+          if (compactAgent === 'opencode') {
+            compactProcess.stdin.write(compactPrompt);
+            compactProcess.stdin.end();
+          }
+          
+          let output = '';
+          let errorOutput = '';
+          
+          compactProcess.stdout.on('data', (data) => {
+            const text = data.toString();
+            output += text;
+            ws.send(JSON.stringify({
+              type: 'agent_output',
+              projectId,
+              outputType: 'stdout',
+              data: text
+            }));
+          });
+          
+          compactProcess.stderr.on('data', (data) => {
+            const text = data.toString();
+            errorOutput += text;
+            ws.send(JSON.stringify({
+              type: 'agent_output',
+              projectId,
+              outputType: 'stderr',
+              data: text
+            }));
+          });
+          
+          compactProcess.on('close', async (code) => {
+            await compactOnComplete({ code, output, errorOutput });
+          });
+          
+          compactProcess.on('error', (error) => {
+            logger.error('AI_AGENT', 'Compact process error', error);
+            projectLocks.delete(projectId);
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: `Failed to start compact process: ${error.message}`
+            }));
+          });
+          
+        } catch (error) {
+          projectLocks.delete(projectId);
+          logger.error('AI_AGENT', 'Compact history error', error);
+          ws.send(JSON.stringify({
+            type: 'error',
+            message: `Failed to compact history: ${error.message}`
+          }));
         }
       } else {
         logger.warn('WEBSOCKET', 'Unknown message type', { 

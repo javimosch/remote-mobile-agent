@@ -3,6 +3,7 @@ const { requireAuth } = require('../middleware/auth');
 const Project = require('../models/Project');
 const fs = require('fs').promises;
 const path = require('path');
+const { loadIgnorePatterns, shouldIgnore } = require('../ignorePatterns');
 const router = express.Router();
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -23,6 +24,9 @@ router.get('/:projectId/tree', async (req, res) => {
     const projectPath = await getProjectPath(req.params.projectId, req.session.userId);
     console.log('[FILES] Project path:', projectPath);
     
+    // Load ignore patterns
+    const ignorePatterns = await loadIgnorePatterns(projectPath);
+    
     async function buildTree(dirPath, relativePath = '') {
       const entries = await fs.readdir(dirPath, { withFileTypes: true });
       const tree = [];
@@ -30,6 +34,12 @@ router.get('/:projectId/tree', async (req, res) => {
       console.log(`[FILES] Reading directory: ${dirPath}, found ${entries.length} entries`);
 
       for (const entry of entries) {
+        // Skip ignored files/directories
+        if (shouldIgnore(entry.name, ignorePatterns)) {
+          console.log(`[FILES] Ignoring: ${entry.name}`);
+          continue;
+        }
+        
         const entryPath = path.join(dirPath, entry.name);
         const relPath = path.join(relativePath, entry.name);
 
@@ -59,7 +69,7 @@ router.get('/:projectId/tree', async (req, res) => {
 
     const tree = await buildTree(projectPath);
     console.log('[FILES] Tree built, root items:', tree.length);
-    console.log('[FILES] Sending tree:', JSON.stringify(tree, null, 2));
+    console.log('[FILES] Filtered tree size:', JSON.stringify(tree).length, 'bytes');
     res.json(tree);
   } catch (error) {
     console.error('[FILES] Get tree error:', error);

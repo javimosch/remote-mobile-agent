@@ -2,6 +2,9 @@ const { createApp } = Vue;
 
 createApp({
   data() {
+    // Load UI state from localStorage
+    const savedUIState = this.loadUIState();
+    
     return {
       isAuthenticated: false,
       loginForm: { email: '', password: '' },
@@ -16,10 +19,10 @@ createApp({
       fileContent: '',
       chatMessages: [],
       chatInput: '',
-      chatVisible: true,
-      fsVisible: true,
-      chatExpanded: false,
-      fsExpanded: false,
+      // Layout state - now using modes instead of binary expanded
+      chatVisible: savedUIState.chatVisible,
+      fsVisible: savedUIState.fsVisible,
+      layoutMode: savedUIState.layoutMode, // 'chat-only', 'fs-only', '20-80', '50-50', '80-20'
       agentRunning: false,
       ws: null
     };
@@ -55,14 +58,114 @@ createApp({
       };
       
       return filterTree(this.fileTree);
+    },
+    
+    fsWidth() {
+      if (!this.fsVisible) return '0';
+      if (!this.chatVisible) return '100%';
+      
+      switch (this.layoutMode) {
+        case '20-80': return '20%';
+        case '50-50': return '50%';
+        case '80-20': return '80%';
+        default: return '50%';
+      }
+    },
+    
+    chatWidth() {
+      if (!this.chatVisible) return '0';
+      if (!this.fsVisible) return '100%';
+      
+      switch (this.layoutMode) {
+        case '20-80': return '80%';
+        case '50-50': return '50%';
+        case '80-20': return '20%';
+        default: return '50%';
+      }
+    },
+    
+    layoutModeLabel() {
+      const labels = {
+        '20-80': 'FS 20% / Chat 80%',
+        '50-50': 'FS 50% / Chat 50%',
+        '80-20': 'FS 80% / Chat 20%'
+      };
+      return labels[this.layoutMode] || '50% / 50%';
+    }
+  },
+  
+  watch: {
+    // Watch UI state changes and save to localStorage
+    chatVisible(newVal) {
+      this.saveUIState();
+      console.log('💾 Saved chat visibility:', newVal);
+    },
+    fsVisible(newVal) {
+      this.saveUIState();
+      console.log('💾 Saved FS visibility:', newVal);
+    },
+    layoutMode(newVal) {
+      this.saveUIState();
+      console.log('💾 Saved layout mode:', newVal);
     }
   },
   
   async mounted() {
+    console.log('🎨 UI State loaded from localStorage:', this.layoutMode);
     await this.checkAuth();
   },
 
   methods: {
+    loadUIState() {
+      try {
+        const saved = localStorage.getItem('uiState');
+        if (saved) {
+          const state = JSON.parse(saved);
+          console.log('📂 Loaded UI state:', state);
+          return {
+            chatVisible: state.chatVisible !== undefined ? state.chatVisible : true,
+            fsVisible: state.fsVisible !== undefined ? state.fsVisible : true,
+            layoutMode: state.layoutMode || '50-50'
+          };
+        }
+      } catch (error) {
+        console.error('❌ Error loading UI state:', error);
+      }
+      
+      // Default state
+      return {
+        chatVisible: true,
+        fsVisible: true,
+        layoutMode: '50-50'
+      };
+    },
+    
+    saveUIState() {
+      try {
+        const state = {
+          chatVisible: this.chatVisible,
+          fsVisible: this.fsVisible,
+          layoutMode: this.layoutMode
+        };
+        localStorage.setItem('uiState', JSON.stringify(state));
+      } catch (error) {
+        console.error('❌ Error saving UI state:', error);
+      }
+    },
+    
+    cycleLayout() {
+      const modes = ['20-80', '50-50', '80-20'];
+      const currentIndex = modes.indexOf(this.layoutMode);
+      const nextIndex = (currentIndex + 1) % modes.length;
+      this.layoutMode = modes[nextIndex];
+      console.log('🔄 Cycled to layout mode:', this.layoutMode);
+    },
+    
+    setLayout(mode) {
+      this.layoutMode = mode;
+      console.log('🎨 Set layout mode:', mode);
+    },
+    
     async checkAuth() {
       try {
         const res = await fetch('/api/auth/me');
@@ -273,16 +376,12 @@ createApp({
 
     toggleChat() {
       this.chatVisible = !this.chatVisible;
-      if (this.chatVisible && this.chatExpanded) {
-        this.fsVisible = false;
-      }
+      console.log('🎨 Toggled chat visibility:', this.chatVisible);
     },
 
     toggleFS() {
       this.fsVisible = !this.fsVisible;
-      if (this.fsVisible && this.fsExpanded) {
-        this.chatVisible = false;
-      }
+      console.log('🎨 Toggled FS visibility:', this.fsVisible);
     },
 
     initWebSocket() {

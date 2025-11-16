@@ -10,6 +10,7 @@ const path = require('path');
 const fs = require('fs');
 const AIAgent = require('./aiAgent');
 const Project = require('./models/Project');
+const { loadIgnorePatterns, shouldIgnore } = require('./ignorePatterns');
 
 // Enhanced logging utility
 const logger = {
@@ -101,6 +102,7 @@ const wsClients = new Map(); // Track WS clients by userId
 
 // File system watcher to notify clients
 const fsWatchers = new Map();
+const fsIgnorePatterns = new Map(); // Store ignore patterns per project
 
 function notifyFSChange(projectId) {
   logger.debug('FS', 'Notifying clients of file system change', { projectId });
@@ -121,14 +123,29 @@ function notifyFSChange(projectId) {
   });
 }
 
-function watchProjectDirectory(projectPath, projectId) {
+async function watchProjectDirectory(projectPath, projectId) {
   if (fsWatchers.has(projectId)) {
     return; // Already watching
   }
 
   try {
+    // Load ignore patterns for this project
+    const ignorePatterns = await loadIgnorePatterns(projectPath);
+    fsIgnorePatterns.set(projectId, ignorePatterns);
+    
     const watcher = fs.watch(projectPath, { recursive: true }, (eventType, filename) => {
       if (filename) {
+        // Check if file should be ignored
+        const patterns = fsIgnorePatterns.get(projectId);
+        if (patterns && shouldIgnore(filename, patterns)) {
+          logger.debug('FS', 'Ignoring file system change', { 
+            projectId, 
+            filename,
+            reason: 'matches ignore pattern'
+          });
+          return;
+        }
+        
         logger.debug('FS', 'File system change detected', { 
           projectId, 
           eventType, 
@@ -139,7 +156,11 @@ function watchProjectDirectory(projectPath, projectId) {
     });
 
     fsWatchers.set(projectId, watcher);
-    logger.info('FS', 'Started watching project directory', { projectId, projectPath });
+    logger.info('FS', 'Started watching project directory', { 
+      projectId, 
+      projectPath,
+      ignorePatterns: ignorePatterns.size 
+    });
   } catch (error) {
     logger.error('FS', 'Error setting up file watcher', error);
   }
@@ -397,6 +418,7 @@ process.on('SIGINT', () => {
   fsWatchers.forEach((watcher, projectId) => {
     try {
       watcher.close();
+      fsIgnorePatterns.delete(projectId); // Clean up ignore patterns
       logger.info('SHUTDOWN', 'Closed file watcher', { projectId });
     } catch (error) {
       logger.error('SHUTDOWN', 'Error closing watcher', error);

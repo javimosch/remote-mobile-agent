@@ -3,6 +3,7 @@ const Project = require('../models/Project');
 const { requireAuth } = require('../middleware/auth');
 const fs = require('fs').promises;
 const path = require('path');
+const HistoryService = require('../services/history');
 const router = express.Router();
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -34,7 +35,10 @@ router.post('/', async (req, res) => {
     const projectPath = path.join(DATA_DIR, normalizedName);
 
     await fs.mkdir(projectPath, { recursive: true });
-    await fs.mkdir(path.join(projectPath, 'history'), { recursive: true });
+    
+    const historyService = new HistoryService(projectPath);
+    await historyService.bootstrap();
+    console.log('[PROJECT] History bootstrapped for:', normalizedName);
 
     const project = await Project.create({
       name,

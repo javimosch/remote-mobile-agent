@@ -97,9 +97,11 @@ app.use('/api/auth', require('./routes/auth'));
 app.use('/api/projects', require('./routes/projects'));
 app.use('/api/files', require('./routes/files'));
 app.use('/api/agent', require('./routes/agent'));
+app.use('/api/health', require('./routes/health'));
 
 const agents = new Map();
-const wsClients = new Map(); // Track WS clients by userId
+const wsClients = new Map();
+const projectLocks = new Map();
 
 // File system watcher to notify clients
 const fsWatchers = new Map();
@@ -198,6 +200,15 @@ wss.on('connection', async (ws, req) => {
       if (data.type === 'chat') {
         const { projectId, prompt, cli, model } = data;
         
+        if (projectLocks.get(projectId)) {
+          logger.warn('AI_AGENT', 'Agent already running for project', { projectId });
+          ws.send(JSON.stringify({ 
+            type: 'error', 
+            message: 'Agent is already running for this project. Please wait.' 
+          }));
+          return;
+        }
+        
         logger.info('AI_AGENT', 'Chat request', { 
           userId, 
           projectId, 
@@ -222,15 +233,13 @@ wss.on('connection', async (ws, req) => {
           projectName: project.normalizedName 
         });
 
-        // Start watching this project directory
         watchProjectDirectory(projectPath, projectId);
 
-        if (!agents.has(projectId)) {
-          logger.info('AI_AGENT', 'Creating new agent instance', { projectId });
-          agents.set(projectId, new AIAgent(projectPath, historyDir, cli, model));
-        }
-
-        const agent = agents.get(projectId);
+        // Always create a new agent with the current CLI/model selection
+        // Don't use cached agent as CLI/model preferences may have changed
+        logger.info('AI_AGENT', 'Creating agent instance', { projectId, cli, model });
+        const agent = new AIAgent(projectPath, historyDir, cli, model);
+        agents.set(projectId, agent);
 
         // Safe send function that checks connection state and handles errors
         const safeSend = (data) => {
@@ -253,16 +262,17 @@ wss.on('connection', async (ws, req) => {
 
         let result;
         try {
+          projectLocks.set(projectId, true);
+          
           result = await agent.executeCommand(
             prompt,
             (output) => {
               try {
-                // output = { type: 'stdout'|'stderr', data: '...' }
                 logger.debug('AI_AGENT', 'Output received', { outputType: output.type, dataLength: output.data?.length });
                 safeSend({
                   type: 'agent_output',
                   projectId,
-                  outputType: output.type, // Rename to avoid conflict
+                  outputType: output.type,
                   data: output.data
                 });
               } catch (error) {
@@ -277,13 +287,14 @@ wss.on('connection', async (ws, req) => {
                   hasError: !!result.error 
                 });
                 
+                projectLocks.delete(projectId);
+                
                 safeSend({
                   type: 'agent_complete',
                   projectId,
                   ...result
                 });
                 
-                // Notify file system change
                 notifyFSChange(projectId);
               } catch (error) {
                 logger.error('AI_AGENT', 'Error in completion callback', error);
@@ -292,11 +303,12 @@ wss.on('connection', async (ws, req) => {
           );
         } catch (error) {
           logger.error('AI_AGENT', 'executeCommand threw error', error);
+          projectLocks.delete(projectId);
           safeSend({ 
             type: 'error', 
             message: `Agent execution failed: ${error.message}` 
           });
-          return; // Exit early
+          return;
         }
 
         if (result.error) {

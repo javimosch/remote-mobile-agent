@@ -1,0 +1,430 @@
+require('dotenv').config();
+const express = require('express');
+const session = require('express-session');
+const MongoStore = require('connect-mongo');
+const mongoose = require('mongoose');
+const cookieParser = require('cookie-parser');
+const http = require('http');
+const WebSocket = require('ws');
+const path = require('path');
+const fs = require('fs');
+const AIAgent = require('./aiAgent');
+const Project = require('./models/Project');
+
+// Enhanced logging utility
+const logger = {
+  log: (level, category, message, data = {}) => {
+    const timestamp = new Date().toISOString();
+    const logEntry = {
+      timestamp,
+      level: level.toUpperCase(),
+      category,
+      message,
+      ...data
+    };
+    
+    const logStr = `[${timestamp}] [${level.toUpperCase()}] [${category}] ${message}`;
+    
+    if (level === 'error') {
+      console.error(logStr, data.error || '');
+      if (data.stack) console.error(data.stack);
+    } else if (level === 'warn') {
+      console.warn(logStr, Object.keys(data).length > 0 ? JSON.stringify(data) : '');
+    } else {
+      console.log(logStr, Object.keys(data).length > 0 ? JSON.stringify(data) : '');
+    }
+  },
+  
+  info: (category, message, data) => logger.log('info', category, message, data),
+  warn: (category, message, data) => logger.log('warn', category, message, data),
+  error: (category, message, error) => logger.log('error', category, message, { 
+    error: error.message, 
+    stack: error.stack 
+  }),
+  debug: (category, message, data) => {
+    if (process.env.DEBUG === 'true') {
+      logger.log('debug', category, message, data);
+    }
+  }
+};
+
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ noServer: true });
+
+const PORT = process.env.PORT || 3000;
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/remote-mobile-agent';
+const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-secret';
+
+logger.info('STARTUP', 'Starting server', { port: PORT });
+
+mongoose.connect(MONGODB_URI)
+  .then(() => logger.info('DATABASE', 'Connected to MongoDB', { uri: MONGODB_URI.split('@')[1] || 'localhost' }))
+  .catch(err => {
+    logger.error('DATABASE', 'MongoDB connection error', err);
+    process.exit(1);
+  });
+
+// Handle MongoDB disconnection
+mongoose.connection.on('disconnected', () => {
+  logger.warn('DATABASE', 'MongoDB disconnected');
+});
+
+mongoose.connection.on('reconnected', () => {
+  logger.info('DATABASE', 'MongoDB reconnected');
+});
+
+const sessionMiddleware = session({
+  secret: SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  store: MongoStore.create({ mongoUrl: MONGODB_URI }),
+  cookie: { 
+    maxAge: 1000 * 60 * 60 * 24 * 7,
+    httpOnly: true
+  }
+});
+
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cookieParser());
+app.use(sessionMiddleware);
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.use('/api/auth', require('./routes/auth'));
+app.use('/api/projects', require('./routes/projects'));
+app.use('/api/files', require('./routes/files'));
+
+const agents = new Map();
+const wsClients = new Map(); // Track WS clients by userId
+
+// File system watcher to notify clients
+const fsWatchers = new Map();
+
+function notifyFSChange(projectId) {
+  logger.debug('FS', 'Notifying clients of file system change', { projectId });
+  
+  // Find all WS clients interested in this project
+  wsClients.forEach((client, userId) => {
+    if (client.readyState === WebSocket.OPEN) {
+      try {
+        client.send(JSON.stringify({
+          type: 'fs_updated',
+          projectId
+        }));
+        logger.debug('FS', 'Sent fs_updated to client', { userId, projectId });
+      } catch (error) {
+        logger.error('FS', 'Error sending fs_updated', error);
+      }
+    }
+  });
+}
+
+function watchProjectDirectory(projectPath, projectId) {
+  if (fsWatchers.has(projectId)) {
+    return; // Already watching
+  }
+
+  try {
+    const watcher = fs.watch(projectPath, { recursive: true }, (eventType, filename) => {
+      if (filename) {
+        logger.debug('FS', 'File system change detected', { 
+          projectId, 
+          eventType, 
+          filename 
+        });
+        notifyFSChange(projectId);
+      }
+    });
+
+    fsWatchers.set(projectId, watcher);
+    logger.info('FS', 'Started watching project directory', { projectId, projectPath });
+  } catch (error) {
+    logger.error('FS', 'Error setting up file watcher', error);
+  }
+}
+
+wss.on('connection', async (ws, req) => {
+  const userId = req.session.userId;
+  logger.info('WEBSOCKET', 'Client connected', { userId });
+
+  if (!userId) {
+    logger.warn('WEBSOCKET', 'Unauthorized connection attempt');
+    ws.close(1008, 'Unauthorized');
+    return;
+  }
+
+  // Track this client
+  wsClients.set(userId, ws);
+
+  ws.on('message', async (message) => {
+    let data;
+    try {
+      data = JSON.parse(message);
+      logger.debug('WEBSOCKET', 'Received message', { userId, type: data.type });
+    } catch (error) {
+      logger.error('WEBSOCKET', 'Invalid JSON in message', error);
+      ws.send(JSON.stringify({ 
+        type: 'error', 
+        message: 'Invalid message format' 
+      }));
+      return;
+    }
+    
+    try {
+      if (data.type === 'chat') {
+        const { projectId, prompt } = data;
+        
+        logger.info('AI_AGENT', 'Chat request', { 
+          userId, 
+          projectId, 
+          promptLength: prompt?.length 
+        });
+        
+        const project = await Project.findOne({ _id: projectId, userId });
+        if (!project) {
+          logger.warn('AI_AGENT', 'Project not found', { userId, projectId });
+          ws.send(JSON.stringify({ type: 'error', message: 'Project not found' }));
+          return;
+        }
+
+        const projectPath = path.join(__dirname, 'data', project.normalizedName);
+        const historyDir = path.join(projectPath, 'history');
+
+        logger.debug('AI_AGENT', 'Project paths', { 
+          projectPath, 
+          historyDir, 
+          projectName: project.normalizedName 
+        });
+
+        // Start watching this project directory
+        watchProjectDirectory(projectPath, projectId);
+
+        if (!agents.has(projectId)) {
+          logger.info('AI_AGENT', 'Creating new agent instance', { projectId });
+          agents.set(projectId, new AIAgent(projectPath, historyDir));
+        }
+
+        const agent = agents.get(projectId);
+
+        // Safe send function that checks connection state and handles errors
+        const safeSend = (data) => {
+          try {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify(data));
+              return true;
+            } else {
+              logger.warn('AI_AGENT', 'WebSocket not open, cannot send message', { 
+                readyState: ws ? ws.readyState : 'null',
+                messageType: data.type 
+              });
+              return false;
+            }
+          } catch (error) {
+            logger.error('AI_AGENT', 'Error in safeSend', error);
+            return false;
+          }
+        };
+
+        let result;
+        try {
+          result = await agent.executeCommand(
+            prompt,
+            (output) => {
+              try {
+                safeSend({
+                  type: 'agent_output',
+                  projectId,
+                  ...output
+                });
+              } catch (error) {
+                logger.error('AI_AGENT', 'Error in output callback', error);
+              }
+            },
+            (result) => {
+              try {
+                logger.info('AI_AGENT', 'Task completed', { 
+                  projectId, 
+                  exitCode: result.code,
+                  hasError: !!result.error 
+                });
+                
+                safeSend({
+                  type: 'agent_complete',
+                  projectId,
+                  ...result
+                });
+                
+                // Notify file system change
+                notifyFSChange(projectId);
+              } catch (error) {
+                logger.error('AI_AGENT', 'Error in completion callback', error);
+              }
+            }
+          );
+        } catch (error) {
+          logger.error('AI_AGENT', 'executeCommand threw error', error);
+          safeSend({ 
+            type: 'error', 
+            message: `Agent execution failed: ${error.message}` 
+          });
+          return; // Exit early
+        }
+
+        if (result.error) {
+          logger.error('AI_AGENT', 'Agent execution error', new Error(result.error));
+          safeSend({ 
+            type: 'error', 
+            message: result.error 
+          });
+        } else if (result) {
+          logger.info('AI_AGENT', 'Agent started', { 
+            projectId, 
+            historyNum: result.historyNum,
+            cli: result.cli 
+          });
+          safeSend({
+            type: 'agent_started',
+            projectId,
+            historyNum: result.historyNum,
+            cli: result.cli
+          });
+        }
+      } else if (data.type === 'fs_refresh') {
+        logger.debug('WEBSOCKET', 'Manual FS refresh requested', { 
+          userId, 
+          projectId: data.projectId 
+        });
+        try {
+          ws.send(JSON.stringify({
+            type: 'fs_updated',
+            projectId: data.projectId
+          }));
+        } catch (error) {
+          logger.error('WEBSOCKET', 'Error sending fs_refresh response', error);
+        }
+      } else {
+        logger.warn('WEBSOCKET', 'Unknown message type', { 
+          userId, 
+          type: data.type 
+        });
+      }
+    } catch (error) {
+      logger.error('WEBSOCKET', 'Message handling error', error);
+      
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ 
+            type: 'error', 
+            message: error.message || 'Internal server error'
+          }));
+        } catch (sendError) {
+          logger.error('WEBSOCKET', 'Error sending error message', sendError);
+        }
+      }
+    }
+  });
+
+  ws.on('error', (error) => {
+    logger.error('WEBSOCKET', 'WebSocket error', error);
+  });
+
+  ws.on('close', (code, reason) => {
+    logger.info('WEBSOCKET', 'Client disconnected', { 
+      userId, 
+      code, 
+      reason: reason.toString() 
+    });
+    wsClients.delete(userId);
+  });
+
+  // Send initial connection confirmation
+  try {
+    ws.send(JSON.stringify({ type: 'connected' }));
+  } catch (error) {
+    logger.error('WEBSOCKET', 'Error sending connection confirmation', error);
+  }
+});
+
+server.on('upgrade', (request, socket, head) => {
+  logger.debug('WEBSOCKET', 'Upgrade request received');
+  
+  sessionMiddleware(request, {}, () => {
+    cookieParser()(request, {}, () => {
+      if (!request.session || !request.session.userId) {
+        logger.warn('WEBSOCKET', 'Unauthorized upgrade attempt');
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      logger.debug('WEBSOCKET', 'Upgrading connection', { 
+        userId: request.session.userId 
+      });
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    });
+  });
+});
+
+// Global error handlers
+process.on('uncaughtException', (error) => {
+  logger.error('PROCESS', 'Uncaught exception - THIS SHOULD NOT HAPPEN', error);
+  console.error('\n=== UNCAUGHT EXCEPTION ===');
+  console.error('Error:', error.message);
+  console.error('Stack:', error.stack);
+  console.error('=========================\n');
+  // Don't exit - we want to see the error but keep running
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  logger.error('PROCESS', 'Unhandled rejection - THIS SHOULD NOT HAPPEN', new Error(String(reason)));
+  console.error('\n=== UNHANDLED REJECTION ===');
+  console.error('Reason:', reason);
+  console.error('Promise:', promise);
+  console.error('===========================\n');
+  // Don't exit - we want to see the error but keep running
+});
+
+// Graceful shutdown
+process.on('SIGINT', () => {
+  logger.info('SHUTDOWN', 'SIGINT received, shutting down gracefully');
+  
+  // Close all file watchers
+  fsWatchers.forEach((watcher, projectId) => {
+    try {
+      watcher.close();
+      logger.info('SHUTDOWN', 'Closed file watcher', { projectId });
+    } catch (error) {
+      logger.error('SHUTDOWN', 'Error closing watcher', error);
+    }
+  });
+  
+  // Close WebSocket server
+  wss.close(() => {
+    logger.info('SHUTDOWN', 'WebSocket server closed');
+  });
+  
+  // Close HTTP server
+  server.close(() => {
+    logger.info('SHUTDOWN', 'HTTP server closed');
+    
+    // Close database connection
+    mongoose.connection.close(false, () => {
+      logger.info('SHUTDOWN', 'MongoDB connection closed');
+      process.exit(0);
+    });
+  });
+});
+
+server.listen(PORT, () => {
+  logger.info('STARTUP', 'Server ready', { 
+    port: PORT,
+    env: process.env.NODE_ENV || 'development',
+    debug: process.env.DEBUG === 'true'
+  });
+  console.log(`\n✅ Server running on http://localhost:${PORT}\n`);
+});

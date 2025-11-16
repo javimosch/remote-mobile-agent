@@ -394,7 +394,7 @@ createApp({
 
       this.ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
-        console.log('📨 WS message:', data.type);
+        console.log('📨 WS message:', data.type, data);
         
         if (data.type === 'agent_started') {
           this.agentRunning = true;
@@ -403,17 +403,19 @@ createApp({
             type: 'system', 
             content: `🤖 Agent started${cliInfo}...` 
           });
+          this.scrollChatToBottom();
         } else if (data.type === 'agent_output') {
-          const content = data.data;
-          this.chatMessages.push({ type: 'agent', content });
+          console.log('📤 Agent output received:', { outputType: data.outputType, dataLength: data.data?.length });
           
-          // Auto-scroll chat to bottom
-          this.$nextTick(() => {
-            const chatContainer = document.querySelector('.overflow-auto');
-            if (chatContainer) {
-              chatContainer.scrollTop = chatContainer.scrollHeight;
-            }
-          });
+          // Check if this is stdout or stderr
+          if (data.data) {
+            const outputType = data.outputType === 'stderr' ? 'error' : 'agent';
+            this.chatMessages.push({ 
+              type: outputType, 
+              content: data.data 
+            });
+            this.scrollChatToBottom();
+          }
         } else if (data.type === 'agent_complete') {
           this.agentRunning = false;
           const status = data.code === 0 ? '✅' : '⚠️';
@@ -421,6 +423,7 @@ createApp({
             type: 'system', 
             content: `${status} Task completed (exit code: ${data.code})` 
           });
+          this.scrollChatToBottom();
           
           // Refresh file tree after agent completes
           console.log('🔄 Auto-refreshing file tree...');
@@ -437,6 +440,7 @@ createApp({
             type: 'error', 
             content: `❌ Error: ${data.message}` 
           });
+          this.scrollChatToBottom();
         } else if (data.type === 'connected') {
           console.log('✅ WebSocket session established');
         }
@@ -463,6 +467,7 @@ createApp({
 
       const message = this.chatInput;
       this.chatMessages.push({ type: 'user', content: message });
+      this.scrollChatToBottom();
 
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({
@@ -473,6 +478,16 @@ createApp({
       }
 
       this.chatInput = '';
+    },
+    
+    scrollChatToBottom() {
+      this.$nextTick(() => {
+        const chatContainer = this.$refs.chatContainer;
+        if (chatContainer) {
+          chatContainer.scrollTop = chatContainer.scrollHeight;
+          console.log('📜 Scrolled chat to bottom');
+        }
+      });
     }
   },
 

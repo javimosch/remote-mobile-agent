@@ -254,10 +254,13 @@ wss.on('connection', async (ws, req) => {
             prompt,
             (output) => {
               try {
+                // output = { type: 'stdout'|'stderr', data: '...' }
+                logger.debug('AI_AGENT', 'Output received', { outputType: output.type, dataLength: output.data?.length });
                 safeSend({
                   type: 'agent_output',
                   projectId,
-                  ...output
+                  outputType: output.type, // Rename to avoid conflict
+                  data: output.data
                 });
               } catch (error) {
                 logger.error('AI_AGENT', 'Error in output callback', error);

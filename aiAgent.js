@@ -5,15 +5,35 @@ const { promisify } = require('util');
 const execAsync = promisify(exec);
 
 class AIAgent {
-  constructor(projectPath, historyDir) {
+  constructor(projectPath, historyDir, preferredCLI = null, model = null) {
     this.projectPath = projectPath;
     this.historyDir = historyDir;
     this.isRunning = false;
     this.availableCLI = null;
+    this.preferredCLI = preferredCLI; // 'copilot' or 'gemini'
+    this.model = model; // model name for gemini
   }
 
   async checkAvailableCLI() {
     if (this.availableCLI) return this.availableCLI;
+
+    // If preferred CLI specified, try that first
+    if (this.preferredCLI) {
+      try {
+        const { stdout } = await execAsync(`which ${this.preferredCLI} 2>/dev/null || where ${this.preferredCLI} 2>nul`, { 
+          timeout: 5000,
+          env: process.env 
+        });
+        if (stdout.trim()) {
+          this.availableCLI = this.preferredCLI;
+          this.cliPath = stdout.trim();
+          console.log(`[AI_AGENT] Using preferred CLI: ${this.preferredCLI} at ${this.cliPath}`);
+          return this.preferredCLI;
+        }
+      } catch (e) {
+        console.log(`[AI_AGENT] Preferred CLI ${this.preferredCLI} not found, falling back`);
+      }
+    }
 
     // Check for copilot
     try {
@@ -161,7 +181,14 @@ After completing the task, write a summary to ${historyPath} that includes:
         enrichedPrompt,
         '-y'  // YOLO mode for auto-approval
       ];
-      onOutput({ type: 'stdout', data: `🤖 Using Google Gemini CLI (${cliPath})...\n\n` });
+      
+      // Add model flag if specified
+      if (this.model && this.model !== 'auto') {
+        args.push('-m', this.model);
+        onOutput({ type: 'stdout', data: `🤖 Using Google Gemini CLI (${cliPath}) with model ${this.model}...\n\n` });
+      } else {
+        onOutput({ type: 'stdout', data: `🤖 Using Google Gemini CLI (${cliPath})...\n\n` });
+      }
     }
 
     const agent = spawn(command, args, {
@@ -254,7 +281,12 @@ Full path used: ${command}
       console.log(`[AI_AGENT] Process exited with code ${code}, signal ${signal}`);
     });
 
-    return { success: true, historyNum, cli };
+    return { 
+      success: true, 
+      historyNum, 
+      cli,
+      model: this.model || 'auto'
+    };
   }
 }
 

@@ -195,12 +195,14 @@ wss.on('connection', async (ws, req) => {
     
     try {
       if (data.type === 'chat') {
-        const { projectId, prompt } = data;
+        const { projectId, prompt, cli, model } = data;
         
         logger.info('AI_AGENT', 'Chat request', { 
           userId, 
           projectId, 
-          promptLength: prompt?.length 
+          promptLength: prompt?.length,
+          cli: cli || 'copilot',
+          model: model || 'auto'
         });
         
         const project = await Project.findOne({ _id: projectId, userId });
@@ -224,7 +226,7 @@ wss.on('connection', async (ws, req) => {
 
         if (!agents.has(projectId)) {
           logger.info('AI_AGENT', 'Creating new agent instance', { projectId });
-          agents.set(projectId, new AIAgent(projectPath, historyDir));
+          agents.set(projectId, new AIAgent(projectPath, historyDir, cli, model));
         }
 
         const agent = agents.get(projectId);
@@ -306,13 +308,15 @@ wss.on('connection', async (ws, req) => {
           logger.info('AI_AGENT', 'Agent started', { 
             projectId, 
             historyNum: result.historyNum,
-            cli: result.cli 
+            cli: result.cli,
+            model: result.model
           });
           safeSend({
             type: 'agent_started',
             projectId,
             historyNum: result.historyNum,
-            cli: result.cli
+            cli: result.cli,
+            model: result.model
           });
         }
       } else if (data.type === 'fs_refresh') {

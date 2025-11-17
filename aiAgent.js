@@ -168,6 +168,40 @@ ${this.projectPath}
     const historyNum = await this.historyService.getNextNumber();
     const historyPath = path.join(this.historyDir, `${historyNum}.md`);
     
+    let output = '';
+    let errorOutput = '';
+    
+    // Setup raw log file
+    const rawLogPath = path.join(this.historyDir, 'logs', `${historyNum}.log`);
+    const logsDir = path.join(this.historyDir, 'logs');
+    
+    // Create logs directory
+    try {
+      await fs.mkdir(logsDir, { recursive: true });
+    } catch (err) {
+      console.error('[AI_AGENT] Failed to create logs directory:', err);
+    }
+    
+    // Create log file with header
+    const logHeader = `=============================================================================
+AI Agent Raw Log - Entry ${historyNum}
+=============================================================================
+CLI: ${cli}
+Model: ${this.model || 'auto'}
+Timestamp: ${new Date().toISOString()}
+Project: ${this.projectPath}
+Prompt: ${prompt}
+=============================================================================
+
+`;
+    
+    try {
+      await fs.writeFile(rawLogPath, logHeader);
+      console.log(`[AI_AGENT] Raw log created: ${rawLogPath}`);
+    } catch (err) {
+      console.error('[AI_AGENT] Failed to create log file:', err);
+    }
+    
     const lastEntries = await this.historyService.getLastEntries(3);
     const historySummaries = lastEntries.map(e => `## ${e.file}\n${e.content}`).join('\n\n');
 
@@ -187,8 +221,6 @@ After completing the task, provide a summary in your response that includes:
 DO NOT write to any history file yourself. Just include the summary in your final output.
 `;
 
-    let output = '';
-    let errorOutput = '';
     let command, args;
 
     // Use the full path we found
@@ -297,6 +329,12 @@ Full path used: ${command}
       try {
         const text = data.toString();
         output += text;
+        
+        // Append to raw log file
+        fs.appendFile(rawLogPath, text).catch(err => {
+          console.error('[AI_AGENT] Failed to append stdout to log:', err);
+        });
+        
         try {
           onOutput({ type: 'stdout', data: text });
         } catch (callbackError) {
@@ -311,6 +349,12 @@ Full path used: ${command}
       try {
         const text = data.toString();
         errorOutput += text;
+        
+        // Append to raw log file with marker
+        fs.appendFile(rawLogPath, `[STDERR] ${text}`).catch(err => {
+          console.error('[AI_AGENT] Failed to append stderr to log:', err);
+        });
+        
         try {
           onOutput({ type: 'stderr', data: text });
         } catch (callbackError) {
@@ -325,6 +369,25 @@ Full path used: ${command}
       clearTimeout(timeout);
       this.isRunning = false;
       console.log(`[AI_AGENT] Process closed with code ${code}, signal ${signal}`);
+      
+      // Append final status to raw log
+      const logFooter = `
+=============================================================================
+Process completed
+Exit Code: ${code}
+Signal: ${signal}
+Duration: ${((Date.now() - Date.now()) / 1000).toFixed(2)}s
+Output Length: ${output.length} chars
+Error Output Length: ${errorOutput.length} chars
+=============================================================================
+`;
+      
+      try {
+        await fs.appendFile(rawLogPath, logFooter);
+        console.log(`[AI_AGENT] Raw log completed: ${rawLogPath}`);
+      } catch (err) {
+        console.error('[AI_AGENT] Failed to append log footer:', err);
+      }
       
       try {
         if (code !== 0) {

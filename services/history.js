@@ -267,6 +267,7 @@ This history entry was missing and has been automatically generated to maintain 
 
   generateErrorContent(num, data) {
     const { code, signal, errorOutput, cli, model, prompt } = data;
+    const logFile = `logs/${num}.log`;
     
     return `---
 History-Version: 1
@@ -276,6 +277,7 @@ CLI: ${cli || 'unknown'}
 Model: ${model || 'auto'}
 Exit-Code: ${code}
 Signal: ${signal || 'none'}
+Raw-Log: ${logFile}
 ---
 
 # Entry ${num}
@@ -289,6 +291,7 @@ The agent encountered an error while executing this task.
 - **Model:** ${model || 'auto'}
 - **Exit Code:** ${code}
 - **Signal:** ${signal || 'none'}
+- **Raw Log:** \`${logFile}\`
 
 ### Task Prompt
 \`\`\`
@@ -300,20 +303,36 @@ ${prompt || 'N/A'}
 ${errorOutput || 'No error output captured'}
 \`\`\`
 
+### What This Means
+${code === null && signal === 'SIGTERM' ? 
+  '- The agent was **stopped manually** by the user (Stop button clicked)\n- This is not an error - it was intentionally terminated' :
+  code === 127 ? 
+  '- CLI command not found or failed to spawn\n- The CLI may not be installed or not in PATH' :
+  code > 0 ?
+  '- The agent encountered an error during execution\n- Check the raw log file for complete details' :
+  '- The agent was terminated by a signal\n- This may be due to timeout or system interruption'
+}
+
 ### Recovery Suggestions
-1. Check the error output above for specific issues
-2. Verify the CLI is properly configured
-3. Review the task prompt for potential problems
-4. Try running the task again with corrections
+1. Check the **raw log file** at \`history/${logFile}\` for complete agent output
+2. ${code === null && signal === 'SIGTERM' ? 
+     'If you stopped it intentionally, you can ignore this entry' :
+     'Review the error output above for specific issues'}
+3. Verify the CLI is properly configured
+4. ${code === null && signal === 'SIGTERM' ?
+     'Resume with a new prompt when ready' :
+     'Try running the task again with corrections'}
 
 ## Next Steps
-- Review and fix the issues identified above
-- Re-attempt the task with corrections
+- ${code === null && signal === 'SIGTERM' ?
+     'Continue with the next task' :
+     'Review and fix the issues identified above'}
 `;
   }
 
   generateSuccessContent(num, data) {
     const { cli, model, prompt, output } = data;
+    const logFile = `logs/${num}.log`;
     
     return `---
 History-Version: 1
@@ -322,6 +341,7 @@ Entry-Type: success
 CLI: ${cli || 'unknown'}
 Model: ${model || 'auto'}
 Exit-Code: 0
+Raw-Log: ${logFile}
 ---
 
 # Entry ${num}
@@ -332,6 +352,7 @@ Exit-Code: 0
 - **CLI Used:** ${cli || 'unknown'}
 - **Model:** ${model || 'auto'}
 - **Status:** ✅ Success
+- **Raw Log:** \`${logFile}\`
 
 ### Task Prompt
 \`\`\`
@@ -343,6 +364,10 @@ ${this.extractSummaryFromOutput(output)}
 
 ## Next Steps
 ${this.extractNextStepsFromOutput(output)}
+
+---
+
+**Note:** Complete agent output and reasoning steps are available in \`history/${logFile}\`
 `;
   }
 
